@@ -1,5 +1,20 @@
 # Active Context — FastNote
 
+**追加（2026-11-28，聊天永久删除 + 清空服务器聊天历史；同日随 git 提交 bump 至 **v0.33.0**、server **0.13.0 需重新部署**）**：
+
+1. **永久删除指定聊天**（聊天列表每行 hover 出现 🗑，触屏常显；`confirm` 一次）：`DELETE /api/v1/sync/chat/peers/:peerId` 物理删除该账号此 peer 的 `chat_blobs` + `chat_attachment_blobs`（含墓碑），并写会话级标记 `chat_clears {peer_id, cleared_before}`。客户端 `SyncClient.deleteChatConversation` **先删服务器再删本地**（服务器失败则什么都不动，避免本地删了下次同步又拉回来）；本地 `storage.deleteChatConversation(peerId, before?)` 硬删消息行 + 附件行（走 `by_peer` 索引，无墓碑）。其它设备经 `GET /sync/chat` 新字段 `deleted_peers` 得知，删本地 `sentAt <= cleared_before` 的部分，`syncChatMessages` 返回 `removedPeerIds`（`syncAll` 结果里是 `chatRemovedPeerIds`），两端据此重载历史。只删本账号副本，对方记录不动。文件传输助手同样可清空（置顶行保留，无消息时不显示 🗑）。
+2. **清空服务器聊天历史**（`ChatSidebar` 底部按钮，**连续两次 confirm**）：`DELETE /api/v1/sync/chat` 删全账号消息/附件密文，写账号级标记（`peer_id='*'`）。**不向设备传播**——各设备本地记录原样保留；附件墓碑行保留（未同步设备仍需据此清理此前删掉的附件）。完成后侧栏显示"已清空：N 条消息、M 个附件"。
+3. **迟到推送拦截**：两个 DELETE 之后，`PUT /sync/chat/:id`（`sent_at <= cleared_before`）与 `PUT /sync/chat-attachments/:id`（`updated_at <= cleared_before`）返回 `{ok:true, dropped:true}` 不落库——删除时离线的设备之后补推不会让历史在服务器复活，客户端照常标记已同步。
+4. **关键设计点 / 坑**：
+   - **标记每台设备只应用一次**（已应用的记在 `vault_meta.chat_delete_markers`，`META_KEYS.chatDeleteMarkers`；发起删除的设备用 DELETE 返回的 `cleared_before` 直接记为已应用）。原因：`cleared_before` 是服务器时钟、`sentAt` 是发送方设备时钟，若每次同步都重放标记，对端时钟偏慢时会持续误删新消息。
+   - **IM 会话状态不删、只隐藏**：删掉 `IMSessionState` 会把 send/recv 计数器归零，对端按重放检查会拒收我们之后的消息。所以新增 `loadHiddenChatPeers/saveHiddenChatPeers`（localStorage，按库命名空间），`chatSessions` memo 过滤无消息的隐藏 peer；来新消息（`persistChatMessage`）或重新发起聊天（`handleStartChat`）自动取消隐藏。列表刷新靠 `chatListNonce`。
+   - 桌面 `handleDeleteChat` 依赖 `expireSession`，必须定义在其**之后**（useCallback deps 数组的 TDZ），所以放在 `handleDeleteChatMessage` 旁而非聊天同步那一组里。
+   - 旧服务器（未部署新端点）点删除会 404 → 提示 `apiClient.chatDeleteFailed`（"服务器可能尚未升级"），本地不动。
+5. **已知取舍**：清空/删除时刻前后几秒内、且时间戳早于服务器时钟的消息（设备时钟偏慢）可能不被服务器收录（清空）或在其它设备首次应用标记时被一并删掉（单会话删除）——窗口等于时钟偏差，NTP 正常时约等于零。其它设备要到下一次聊天同步（重连/解锁/手动同步）才会删本地副本。
+6. **验证**：临时脚本起真实 server + fake-indexeddb 上的真实 `WebStorageAdapter`，三设备场景 43 断言全过（删除后服务器/本地/附件状态、他人账号不受影响、续聊消息不被误删、离线设备迟到推送被丢弃且本地清理、标记不重放、清空后本地保留+墓碑保留+新消息可再入库、401/400 守卫、CORS 预检放行 DELETE）；浏览器实测 UI 六项全过（取消路径不发请求、二次确认任一步取消即中止、删除后重载不复活）。全仓 typecheck + `pnpm build` + `cap sync android` 通过。`docs/PROTOCOL.md`、`docs/DATABASE.md`（新 §2.6 `chat_clears`）已更新。i18n 新键 `chatSidebar.deleteChat*/clearServer*`、`apiClient.chatDeleteFailed`。
+
+**追加（2026-10-22，内置 AI 模型列表更新，随 v0.33.0 提交）**：`packages/ai` `CLAUDE_MODELS` 按用户指定改为 `claude-opus-5-5`（**默认**，`DEFAULT_CLAUDE_MODEL` 现在显式写死而非取列表首位）/ `claude-fable-5-1` / `claude-sonnet-5-5` / `claude-haiku-5-5`；i18n 超时提示里的示例模型 ID 同步改为 `claude-sonnet-5-5`。已保存的旧模型 ID 在桌面 `SettingsModal` 与安卓设置里都会显示为"自定义"并保留原值，无需迁移。
+
 **追加（2026-10-21/22 提交，笔记同步冲突三层方案：CAS 检测 + 文本三方合并 + 改进版冲突副本 + 左右对比合并视图；随 git 提交 bump 至 **v0.32.0**，server 同轮 bump **0.12.0 需重新部署**）**：
 
 用户问"电脑手机两端同时改同一文件如何解冲突"，确认方案后实施。此前的根因：server 只判 `version < existing` 才 409，两端都从 N 改到 N+1 时第二个推送**静默覆盖**；客户端冲突处理也只是复制一份带"(冲突副本)"的节点且原笔记仍 pending、下次又重推。

@@ -35,13 +35,13 @@ export interface ClaudeModelInfo {
 
 /** Built-in model choices; users can also type a custom model ID in settings. */
 export const CLAUDE_MODELS: ClaudeModelInfo[] = [
-  { id: 'claude-sonnet-5', label: 'Claude Sonnet 5' },
-  { id: 'claude-fable-5', label: 'Claude Fable 5' },
-  { id: 'claude-opus-4-8', label: 'Claude Opus 4.8' },
-  { id: 'claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5' },
+  { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+  { id: 'claude-fable-5-1', label: 'Claude Fable 5.1' },
+  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+  { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
 ];
 
-export const DEFAULT_CLAUDE_MODEL = CLAUDE_MODELS[0].id;
+export const DEFAULT_CLAUDE_MODEL = 'claude-opus-5-5';
 
 /**
  * Generous output budget: reasoning models spend part of it on (invisible) thinking blocks

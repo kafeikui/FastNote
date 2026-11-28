@@ -242,6 +242,12 @@ export interface StorageAdapter {
   listChatMessagesDecrypted(notesKey: Uint8Array): Promise<ChatMessage[]>;
   saveChatMessage(message: ChatMessage, notesKey: Uint8Array, opts?: { markPending?: boolean }): Promise<void>;
   deleteChatMessage(id: string, notesKey: Uint8Array): Promise<void>;
+  /**
+   * Hard-deletes a conversation's local messages and their attachment blobs (no tombstones —
+   * the server copies are removed by the conversation delete itself). With `before`, only
+   * messages sent up to that instant go. Returns the number of messages removed.
+   */
+  deleteChatConversation(peerId: string, before?: string): Promise<number>;
   hasChatMessage(id: string): Promise<boolean>;
   listPendingChatMessages(): Promise<Array<{ id: string }>>;
   getChatMessageWire(id: string): Promise<ChatMessageWirePayload | null>;
@@ -828,6 +834,21 @@ export class WebStorageAdapter implements StorageAdapter {
     await Promise.all(attRows.map((row) => db.put('chat_attachments_local', tombstoneChatAttachment(row))));
     await db.delete('chat_messages_local', id);
     void notesKey;
+  }
+
+  async deleteChatConversation(peerId: string, before?: string): Promise<number> {
+    const db = await this.getDb();
+    const rows = await db.getAllFromIndex('chat_messages_local', 'by_peer', peerId);
+    let removed = 0;
+    for (const row of rows) {
+      if (before !== undefined && row.sentAt > before) continue;
+      // Key-only lookup: the attachment rows hold the encrypted blobs, no need to load them.
+      const attKeys = await db.getAllKeysFromIndex('chat_attachments_local', 'by_message', row.id);
+      for (const key of attKeys) await db.delete('chat_attachments_local', key);
+      await db.delete('chat_messages_local', row.id);
+      removed++;
+    }
+    return removed;
   }
 
   async hasChatMessage(id: string): Promise<boolean> {

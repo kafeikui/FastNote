@@ -3624,6 +3624,10 @@ body.fn-resizing-note .fn-note-resize-handle::after {
 .fn-chat-sidebar__item--self {
   border-color: var(--border);
   background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+/* The gap under the pinned entry lives on the row, so its delete button stays centred. */
+.fn-chat-sidebar__list > li:has(> .fn-chat-sidebar__item--self) {
   margin-bottom: 0.35rem;
 }
 
@@ -3634,6 +3638,76 @@ body.fn-resizing-note .fn-note-resize-handle::after {
 .fn-chat-sidebar__item.active {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
+/* Row wrapper: the item button plus its (sibling, absolutely placed) delete button. */
+.fn-chat-sidebar__row {
+  position: relative;
+}
+
+/* Reserve room so the delete button never sits on top of the name/preview text. */
+.fn-chat-sidebar__row:has(> .fn-chat-sidebar__delete) > .fn-chat-sidebar__item {
+  padding-right: 2.1rem;
+}
+
+.fn-chat-sidebar__delete {
+  position: absolute;
+  top: 50%;
+  right: 0.35rem;
+  transform: translateY(-50%);
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 0.9rem;
+  line-height: 1;
+  padding: 0.3rem;
+  border-radius: 6px;
+  opacity: 0;
+}
+
+.fn-chat-sidebar__row:hover > .fn-chat-sidebar__delete,
+.fn-chat-sidebar__delete:focus-visible {
+  opacity: 0.6;
+}
+
+.fn-chat-sidebar__delete:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--danger, #c0392b);
+  background: color-mix(in srgb, var(--danger, #c0392b) 12%, transparent);
+}
+
+.fn-chat-sidebar__delete:disabled {
+  cursor: progress;
+}
+
+/* No hover on touch screens — keep the delete button visible. */
+@media (hover: none), (pointer: coarse) {
+  .fn-chat-sidebar__delete {
+    opacity: 0.6;
+    padding: 0.45rem;
+  }
+}
+
+.fn-chat-sidebar__clear {
+  flex-shrink: 0;
+  padding: 0.4rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.fn-chat-sidebar__clear:hover:not(:disabled) {
+  color: var(--danger, #c0392b);
+  border-color: var(--danger, #c0392b);
+}
+
+.fn-chat-sidebar__clear:disabled {
+  cursor: progress;
+  opacity: 0.6;
 }
 
 .fn-chat-sidebar__item-head {

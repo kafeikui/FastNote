@@ -168,6 +168,8 @@ export const META_KEYS = {
   searchIndexFingerprint: 'search_index_fingerprint',
   chatSessions: 'chat_sessions',
   chatStorageMigrated: 'chat_storage_migrated',
+  /** JSON `{ [peerId]: clearedBefore }` — conversation-deletion markers already applied here. */
+  chatDeleteMarkers: 'chat_delete_markers',
   boundUsername: 'bound_username',
   /** Encrypted JSON `{apiKey, model}` for the AI Workbench, per vault. */
   aiSettings: 'ai_settings',

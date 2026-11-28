@@ -43,6 +43,32 @@ export interface SyncChatMessageItem {
   ciphertext: string;
 }
 
+/**
+ * A conversation that was permanently deleted on some device of the account: local messages
+ * with that peer sent up to `cleared_before` are to be dropped on every other device.
+ */
+export interface SyncChatDeletedPeer {
+  peer_id: string;
+  cleared_before: string;
+}
+
+/** Result of a server-side chat history deletion: removed row counts + the server's cut-off. */
+export interface ChatClearResult {
+  messages: number;
+  attachments: number;
+  /** Server timestamp of the deletion; '' if the server didn't report one. */
+  clearedBefore: string;
+}
+
+function parseChatClearResult(raw: unknown): ChatClearResult {
+  const data = (raw ?? {}) as { messages?: number; attachments?: number; cleared_before?: string };
+  return {
+    messages: data.messages ?? 0,
+    attachments: data.attachments ?? 0,
+    clearedBefore: data.cleared_before ?? "",
+  };
+}
+
 /** Full chat attachment blob (meta + data ciphertext), fetched on demand per attachment. */
 export interface SyncChatAttachmentItem {
   attachment_id: string;
@@ -376,14 +402,49 @@ export class ApiClient {
     if (!res.ok) throw await this.httpError(res, `PUT /sync/chat/${messageId}`, "apiClient.syncPushFailed");
   }
 
-  async pullChatMessages(token: string): Promise<SyncChatMessageItem[]> {
+  /**
+   * Full chat history pull. `deletedPeers` lists conversations permanently deleted on another
+   * device (empty against servers that predate chat deletion).
+   */
+  async pullChatMessages(
+    token: string,
+  ): Promise<{ items: SyncChatMessageItem[]; deletedPeers: SyncChatDeletedPeer[] }> {
     const res = await fetch(this.url("/api/v1/sync/chat"), {
       headers: { Authorization: `Bearer ${token}` },
     });
     this.assertAuthed(res);
     if (!res.ok) throw await this.httpError(res, "GET /sync/chat", "apiClient.syncPullFailed");
-    const data = (await res.json()) as { items: SyncChatMessageItem[] };
-    return data.items;
+    const data = (await res.json()) as { items: SyncChatMessageItem[]; deleted_peers?: SyncChatDeletedPeer[] };
+    return { items: data.items, deletedPeers: data.deleted_peers ?? [] };
+  }
+
+  /**
+   * Clears the account's whole server-side chat history (message and attachment blobs). Server
+   * copies only: local history on this and other devices is untouched.
+   */
+  async clearChatHistory(token: string): Promise<ChatClearResult> {
+    const res = await fetch(this.url("/api/v1/sync/chat"), {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    this.assertAuthed(res);
+    if (!res.ok) throw await this.httpError(res, "DELETE /sync/chat", "apiClient.chatDeleteFailed");
+    return parseChatClearResult(await res.json());
+  }
+
+  /**
+   * Permanently deletes one conversation from the account: its server blobs are removed and
+   * the account's other devices drop their local copies on their next chat sync.
+   */
+  async deleteChatConversation(token: string, peerId: string): Promise<ChatClearResult> {
+    const res = await fetch(this.url(`/api/v1/sync/chat/peers/${encodeURIComponent(peerId)}`), {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    this.assertAuthed(res);
+    if (!res.ok)
+      throw await this.httpError(res, `DELETE /sync/chat/peers/${peerId}`, "apiClient.chatDeleteFailed");
+    return parseChatClearResult(await res.json());
   }
 
   async pushChatAttachment(
@@ -1054,6 +1115,36 @@ export function loadShortcuts(): ShortcutBindings {
 
 export function saveShortcuts(bindings: ShortcutBindings): void {
   localStorage.setItem(SHORTCUTS_KEY, JSON.stringify(bindings));
+}
+
+function chatHiddenPeersKey(namespace?: string): string {
+  const ns = sanitizeStorageNamespace(namespace ?? loadStorageNamespace());
+  return ns === "default"
+    ? "fastnote_chat_hidden_peers"
+    : `fastnote_chat_hidden_peers_${ns}`;
+}
+
+/**
+ * Peers whose conversation was permanently deleted and should no longer be listed. Their IM
+ * session state is deliberately kept (dropping it would reset the replay counters, and the
+ * peer would then reject our next messages as replays) — the session is only hidden from the
+ * chat list until a new message arrives or the user starts the chat again.
+ */
+export function loadHiddenChatPeers(namespace?: string): string[] {
+  try {
+    const raw = localStorage.getItem(chatHiddenPeersKey(namespace));
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHiddenChatPeers(peerIds: string[], namespace?: string): void {
+  const key = chatHiddenPeersKey(namespace);
+  const unique = [...new Set(peerIds)];
+  if (unique.length === 0) localStorage.removeItem(key);
+  else localStorage.setItem(key, JSON.stringify(unique));
 }
 
 function chatUnreadKey(namespace?: string): string {

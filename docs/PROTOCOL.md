@@ -182,11 +182,37 @@
       "sent_at": "...",
       "ciphertext": "<base64>"
     }
+  ],
+  "deleted_peers": [
+    { "peer_id": "uuid", "cleared_before": "<服务端删除时刻 ISO 时间>" }
   ]
 }
 ```
 
 客户端对本地已存在的 `message_id` 直接跳过、不覆盖（详见 `docs/DATABASE.md` §2.5）。这是登录云账号后能在新设备上看到历史聊天记录的机制；离线消息实时/补发投递仍走独立的 `message_queue` + WebSocket（见下）。
+
+`deleted_peers`（旧版服务端没有该字段，客户端按空数组处理）列出在某台设备上被「永久删除」的会话：其余设备把本地该 `peer_id` 下 `sent_at <= cleared_before` 的消息及其附件硬删除。**每个标记在每台设备上只应用一次**（已应用的 `{peer_id: cleared_before}` 记在本地 `vault_meta.chat_delete_markers`）——`cleared_before` 是服务端时钟而 `sent_at` 来自发送方设备时钟，反复应用可能在对端时钟偏慢时误删新消息。
+
+### DELETE `/api/v1/sync/chat/peers/:peerId`（需鉴权，永久删除单个会话）
+
+删除该账号下此 `peer_id` 的全部消息密文和附件密文（含墓碑），并记录会话级清除标记（`chat_clears`），经上面的 `deleted_peers` 传播到同账号其它设备。返回：
+
+```json
+{ "ok": true, "messages": 12, "attachments": 3, "cleared_before": "..." }
+```
+
+只影响本账号的副本，对方账号的记录不受影响。`peerId` 为 `*` 返回 400。
+
+### DELETE `/api/v1/sync/chat`（需鉴权，清空服务器聊天历史）
+
+删除该账号在服务端的**全部**聊天消息密文和附件密文，返回体同上。与单会话删除的区别：
+
+- **不向设备传播**——只记账号级标记（`peer_id = "*"`），不出现在 `deleted_peers` 里，各设备本地记录原样保留。
+- 附件墓碑（已无密文的删除记录）保留，尚未同步的设备仍能据此清掉此前被删的附件。
+
+### 清除标记对迟到推送的拦截
+
+两个 DELETE 之后，`PUT /sync/chat/:messageId` 遇到 `sent_at <= cleared_before`、`PUT /sync/chat-attachments/:id` 遇到 `updated_at <= cleared_before`（取会话级与账号级标记中较新者）时返回 `{ "ok": true, "dropped": true }` 而不落库——删除时离线的设备之后补推旧数据不会让已删历史在服务端复活，客户端照常标记为已同步、不再重试。
 
 ### 笔记明文结构（加密前，由客户端自行约定，服务端不感知）
 

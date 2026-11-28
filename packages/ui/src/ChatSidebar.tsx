@@ -20,6 +20,15 @@ interface ChatSidebarProps {
   selfPeerId?: string | null;
   onSelectPeer: (peerId: string, peerName: string) => void;
   onStartChat: (username: string) => Promise<void>;
+  /**
+   * Permanently deletes a conversation (server copy + local copy; the account's other devices
+   * follow on their next sync). Rows get a delete button only when this is provided and the
+   * user is logged in — without a session the server copy can't be removed, and a local-only
+   * delete would just be undone by the next history sync.
+   */
+  onDeleteChat?: (peerId: string) => Promise<void>;
+  /** Clears the account's server-side chat history; resolves with the removed row counts. */
+  onClearServerHistory?: () => Promise<{ messages: number; attachments: number }>;
 }
 
 export function buildChatSessions(
@@ -68,11 +77,16 @@ export function ChatSidebar({
   selfPeerId = null,
   onSelectPeer,
   onStartChat,
+  onDeleteChat,
+  onClearServerHistory,
 }: ChatSidebarProps) {
   const t = useT();
   const [username, setUsername] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  /** A delete/clear request is in flight — blocks a second one from starting. */
+  const [busy, setBusy] = useState(false);
 
   // The self-chat is rendered as a pinned entry above the list, so keep it out of the
   // regular time-sorted sessions.
@@ -104,6 +118,58 @@ export function ChatSidebar({
     }
   }
 
+  const withReason = (label: string, err: unknown) =>
+    err instanceof Error && err.message ? `${label}: ${err.message}` : label;
+
+  async function handleDeleteChat(peerId: string, peerName: string, isSelf: boolean) {
+    if (!onDeleteChat || busy) return;
+    const confirmKey = isSelf ? 'chatSidebar.deleteSelfChatConfirm' : 'chatSidebar.deleteChatConfirm';
+    if (!confirm(t(confirmKey, { name: peerName }))) return;
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      await onDeleteChat(peerId);
+    } catch (err) {
+      setError(withReason(t('chatSidebar.deleteChatFailed'), err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClearServer() {
+    if (!onClearServerHistory || busy) return;
+    // Deliberately two prompts: this wipes the whole account's cloud history in one go.
+    if (!confirm(t('chatSidebar.clearServerConfirm'))) return;
+    if (!confirm(t('chatSidebar.clearServerConfirmAgain'))) return;
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const removed = await onClearServerHistory();
+      setNotice(t('chatSidebar.clearServerDone', { messages: removed.messages, attachments: removed.attachments }));
+    } catch (err) {
+      setError(withReason(t('chatSidebar.clearServerFailed'), err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const canDelete = sessionLoggedIn && !!onDeleteChat;
+  const renderDelete = (peerId: string, peerName: string, isSelf: boolean) =>
+    canDelete ? (
+      <button
+        type="button"
+        className="fn-chat-sidebar__delete"
+        title={t('chatSidebar.deleteChat')}
+        aria-label={t('chatSidebar.deleteChat')}
+        disabled={busy}
+        onClick={() => void handleDeleteChat(peerId, peerName, isSelf)}
+      >
+        🗑
+      </button>
+    ) : null;
+
   return (
     <div className="fn-chat-sidebar">
       <p className="fn-unlock__hint">{t('chatSidebar.tagline')}</p>
@@ -125,9 +191,10 @@ export function ChatSidebar({
         </button>
       </form>
       {error && <p className="fn-unlock__error">{error}</p>}
+      {notice && <p className="fn-unlock__hint">{notice}</p>}
       <ul className="fn-chat-sidebar__list">
         {sessionLoggedIn && selfPeerId && (
-          <li>
+          <li className="fn-chat-sidebar__row">
             <button
               type="button"
               className={`fn-chat-sidebar__item fn-chat-sidebar__item--self${selfPeerId === activePeerId ? ' active' : ''}`}
@@ -155,13 +222,15 @@ export function ChatSidebar({
                 </time>
               ) : null}
             </button>
+            {/* Nothing to clear until the assistant thread has at least one message. */}
+            {selfSession?.lastAt ? renderDelete(selfPeerId, selfName, true) : null}
           </li>
         )}
         {sorted.length === 0 ? (
           <li className="fn-chat-sidebar__empty">{t('chatSidebar.empty')}</li>
         ) : (
           sorted.map((s) => (
-            <li key={s.peerId}>
+            <li key={s.peerId} className="fn-chat-sidebar__row">
               <button
                 type="button"
                 className={`fn-chat-sidebar__item${s.peerId === activePeerId ? ' active' : ''}`}
@@ -189,10 +258,22 @@ export function ChatSidebar({
                   </time>
                 ) : null}
               </button>
+              {renderDelete(s.peerId, s.peerName, false)}
             </li>
           ))
         )}
       </ul>
+      {sessionLoggedIn && onClearServerHistory && (
+        <button
+          type="button"
+          className="fn-chat-sidebar__clear"
+          title={t('chatSidebar.clearServerHint')}
+          disabled={busy}
+          onClick={() => void handleClearServer()}
+        >
+          🗑 {t('chatSidebar.clearServer')}
+        </button>
+      )}
     </div>
   );
 }

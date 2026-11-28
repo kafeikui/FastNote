@@ -5,7 +5,7 @@ import jwt from 'jsonwebtoken';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { WebSocket } from 'ws';
-import { JsonRelayStore } from './store.js';
+import { CHAT_CLEAR_ALL, JsonRelayStore } from './store.js';
 import { migrateRelayDbIfNeeded } from './migrate.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -226,6 +226,9 @@ app.put<{
   if (!peer_id || !direction || !sent_at || !ciphertext) {
     return reply.code(400).send({ error: 'missing fields' });
   }
+  // A late push from a device that was offline when this history was deleted/cleared: accept
+  // and drop it, so the client stops retrying and the deleted history doesn't come back.
+  if (sent_at <= store.chatClearedBefore(userId, peer_id)) return { ok: true, dropped: true };
   store.upsertChatMessage(userId, messageId, peer_id, direction, sent_at, ciphertext, new Date().toISOString());
   return { ok: true };
 });
@@ -242,7 +245,32 @@ app.get('/api/v1/sync/chat', async (req, reply) => {
       sent_at: r.sent_at,
       ciphertext: r.ciphertext,
     })),
+    // Conversations permanently deleted on some device: every other device drops its local
+    // messages for that peer sent up to `cleared_before`.
+    deleted_peers: store.listChatDeletedPeers(userId),
   };
+});
+
+// Clears the account's whole server-side chat history (message + attachment blobs). Server
+// copies only — devices keep whatever they hold locally; nothing is propagated to them.
+app.delete('/api/v1/sync/chat', async (req, reply) => {
+  const userId = authUser(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'unauthorized' });
+  const clearedBefore = new Date().toISOString();
+  const removed = store.clearChatHistory(userId, null, clearedBefore);
+  return { ok: true, ...removed, cleared_before: clearedBefore };
+});
+
+// Permanently deletes one conversation from the account: server blobs now, and (via the
+// `deleted_peers` marker in GET /sync/chat) the local copies on the account's other devices.
+app.delete<{ Params: { peerId: string } }>('/api/v1/sync/chat/peers/:peerId', async (req, reply) => {
+  const userId = authUser(req.headers.authorization);
+  if (!userId) return reply.code(401).send({ error: 'unauthorized' });
+  const { peerId } = req.params;
+  if (!peerId || peerId === CHAT_CLEAR_ALL) return reply.code(400).send({ error: 'invalid peer_id' });
+  const clearedBefore = new Date().toISOString();
+  const removed = store.clearChatHistory(userId, peerId, clearedBefore);
+  return { ok: true, ...removed, cleared_before: clearedBefore };
 });
 
 // Chat attachment blobs (meta + data encrypted client-side). Pushed after send; other devices
@@ -266,6 +294,8 @@ app.put<{
   if (!message_id || !peer_id || !updated_at || (!deleted && (!meta_ciphertext || !data_ciphertext))) {
     return reply.code(400).send({ error: 'missing fields' });
   }
+  // Same late-push guard as for message blobs (see PUT /sync/chat/:messageId).
+  if (updated_at <= store.chatClearedBefore(userId, peer_id)) return { ok: true, dropped: true };
   store.upsertChatAttachment(
     userId,
     attachmentId,

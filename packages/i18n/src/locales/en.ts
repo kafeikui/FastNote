@@ -232,7 +232,7 @@ export const en: Dictionary = {
     deleteMessage: 'Delete this message',
     resendMessage: 'Resend this message',
     timeoutConnect:
-      'Timed out connecting to the Anthropic server (no response in 30s). Check that api.anthropic.com is reachable from your network (a proxy is required in some regions) and that the model ID is spelled correctly (e.g. claude-sonnet-5).',
+      'Timed out connecting to the Anthropic server (no response in 30s). Check that api.anthropic.com is reachable from your network (a proxy is required in some regions) and that the model ID is spelled correctly (e.g. claude-sonnet-5-5).',
     timeoutStream: 'The reply stream stalled (no data for 90s); the request was stopped — you can retry.',
     thinkingDeep: 'Thinking deeply… ({chars} chars of reasoning so far, no visible text yet)',
     sentAt: 'Sent',
@@ -450,6 +450,19 @@ export const en: Dictionary = {
     startFailed: 'Could not start the conversation',
     selfChat: 'File Transfer',
     selfChatHint: 'Message yourself — synced across all your signed-in devices',
+    deleteChat: 'Delete this chat permanently',
+    deleteChatConfirm:
+      'Permanently delete the chat with "{name}"?\n\nAll messages and attachments will be removed from this device and from the server, and from your other devices once they sync. This cannot be undone.\n(The other person\'s copy is not affected.)',
+    deleteSelfChatConfirm:
+      'Permanently clear "{name}"?\n\nAll messages and attachments will be removed from this device and from the server, and from your other devices once they sync. This cannot be undone.',
+    deleteChatFailed: 'Could not delete the chat',
+    clearServer: 'Clear server chat history',
+    clearServerHint: 'Deletes all chat messages and chat attachments stored on the server (local history on your devices is kept)',
+    clearServerConfirm:
+      'Clear all chat history on the server?\n\n· Every chat message and chat attachment stored on the server will be permanently deleted\n· Local chat history already on this and other devices is not affected\n· Newly signed-in devices will no longer be able to pull this history; attachments that exist only in the cloud can no longer be opened',
+    clearServerConfirmAgain: 'Please confirm again: once cleared, the server chat history cannot be recovered. Continue?',
+    clearServerDone: 'Server chat history cleared: {messages} message(s), {attachments} attachment(s)',
+    clearServerFailed: 'Could not clear the server chat history',
   },
   chatAttachment: {
     deleteConfirm: 'Delete attachment "{name}"? It will also be removed from the cloud and from other devices on their next sync. This cannot be undone.',
@@ -584,6 +597,7 @@ export const en: Dictionary = {
     userNotFound: 'User not found',
     syncPushFailed: 'Sync upload failed',
     syncPullFailed: 'Sync download failed',
+    chatDeleteFailed: 'Could not delete chat history on the server (the server may need an upgrade)',
     attachmentPushFailed: 'Attachment upload failed',
     attachmentPullFailed: 'Attachment download failed',
     defaultVaultLabel: 'New vault',

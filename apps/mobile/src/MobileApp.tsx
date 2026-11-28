@@ -6,6 +6,7 @@ import {
   ensureLegacyVaultInRegistry,
   loadChatSessions,
   loadChatUnread,
+  loadHiddenChatPeers,
   loadDeviceLabel,
   loadServerUrl,
   loadSession,
@@ -13,6 +14,7 @@ import {
   loadUiTheme,
   saveChatSessions,
   saveChatUnread,
+  saveHiddenChatPeers,
   saveServerUrl,
   saveSession,
   saveStorageNamespace,
@@ -561,11 +563,16 @@ export function MobileApp() {
     try {
       const client = new SyncClient(new ApiClient(serverUrl(), locale), userSession, buildSyncOptions(t));
       const before = new Map(notesRef.current.map((n) => [n.id, n.contentMd]));
-      const { notes: merged } = await client.syncAll(notesRef.current, derived.notesKey, saveNoteNow, storage);
+      const { notes: merged, result } = await client.syncAll(notesRef.current, derived.notesKey, saveNoteNow, storage);
       if (keysRef.current === derived) {
         setNotes(merged);
         setActiveNoteId((cur) => (cur && merged.some((n) => n.id === cur && !n.trashed) ? cur : null));
         bumpNoteContent(merged.filter((n) => before.has(n.id) && before.get(n.id) !== n.contentMd).map((n) => n.id));
+        // syncAll also runs the chat sync: reflect conversations deleted on another device.
+        if (result.chatRemovedPeerIds.length > 0) {
+          await loadChatHistoryFor(derived);
+          applyRemovedChatPeers(result.chatRemovedPeerIds);
+        }
       }
     } catch (err) {
       console.warn('[notes] sync failed', err);
@@ -636,10 +643,26 @@ export function MobileApp() {
     }, 3000);
   };
 
+  /** Bumped when the hidden-peer list (localStorage) changes, to recompute the chat list. */
+  const [chatListNonce, setChatListNonce] = useState(0);
+  /**
+   * A permanently deleted conversation keeps its IM session (the replay counters must survive,
+   * or the peer would reject our next messages), so the peer is only *hidden* from the chat
+   * list — until a new message arrives or the user starts the chat again.
+   */
+  const setChatPeerHidden = (peerId: string, hidden: boolean) => {
+    const ns = loadStorageNamespace();
+    const current = loadHiddenChatPeers(ns);
+    if (current.includes(peerId) === hidden) return;
+    saveHiddenChatPeers(hidden ? [...current, peerId] : current.filter((id) => id !== peerId), ns);
+    setChatListNonce((n) => n + 1);
+  };
+
   const persistChatMessage = async (message: ChatMessage) => {
     const k = keysRef.current;
     if (!k) return;
     await storage.saveChatMessage(message, k.notesKey);
+    setChatPeerHidden(message.peerId, false);
     setChatMessages((prev) => {
       if (prev.some((m) => m.id === message.id)) {
         return prev.map((m) => (m.id === message.id ? message : m));
@@ -684,6 +707,15 @@ export function MobileApp() {
       saveChatUnread(next, loadStorageNamespace());
       return next;
     });
+  };
+
+  /** Conversations deleted on another device: sync already dropped the local rows — take the
+   *  now-empty sessions off the chat list as well. */
+  const applyRemovedChatPeers = (peerIds: string[]) => {
+    for (const id of peerIds) {
+      setChatPeerHidden(id, true);
+      clearPeerUnread(id);
+    }
   };
 
   const loadChatHistoryFor = async (derived: VaultKeys) => {
@@ -821,9 +853,12 @@ export function MobileApp() {
   const syncChatHistory = async (userSession: UserSession, derived: VaultKeys) => {
     try {
       const client = new SyncClient(new ApiClient(serverUrl(), locale), userSession);
-      const { pulled, deletedAttachmentIds } = await client.syncChatMessages(storage);
-      if (pulled > 0 && keysRef.current === derived) await loadChatHistoryFor(derived);
-      if (keysRef.current === derived) stripDeletedAttachmentRefs(deletedAttachmentIds, derived);
+      const { pulled, deletedAttachmentIds, removedPeerIds } = await client.syncChatMessages(storage);
+      if ((pulled > 0 || removedPeerIds.length > 0) && keysRef.current === derived) await loadChatHistoryFor(derived);
+      if (keysRef.current === derived) {
+        stripDeletedAttachmentRefs(deletedAttachmentIds, derived);
+        applyRemovedChatPeers(removedPeerIds);
+      }
       // AI sessions ride the same account sync (encrypted whole-node blobs, LWW).
       const ai = await client.syncAiSessions(storage, derived.notesKey);
       if (ai.pulled > 0 && keysRef.current === derived) {
@@ -843,9 +878,46 @@ export function MobileApp() {
     const s = sessionRef.current;
     if (!k || !s) throw new Error(t('chatPanel.syncNeedsLogin'));
     const client = new SyncClient(new ApiClient(serverUrl(), locale), s);
-    const { pulled, deletedAttachmentIds } = await client.syncChatMessages(storage);
-    if (pulled > 0 && keysRef.current === k) await loadChatHistoryFor(k);
-    if (keysRef.current === k) stripDeletedAttachmentRefs(deletedAttachmentIds, k);
+    const { pulled, deletedAttachmentIds, removedPeerIds } = await client.syncChatMessages(storage);
+    if ((pulled > 0 || removedPeerIds.length > 0) && keysRef.current === k) await loadChatHistoryFor(k);
+    if (keysRef.current === k) {
+      stripDeletedAttachmentRefs(deletedAttachmentIds, k);
+      applyRemovedChatPeers(removedPeerIds);
+    }
+  };
+
+  /**
+   * Permanently deletes one conversation: server copy first (a failure there leaves everything
+   * intact), then the local rows. Other devices of the account follow on their next chat sync.
+   */
+  const handleDeleteChat = async (peerId: string) => {
+    const s = sessionRef.current;
+    if (!keysRef.current || !s) throw new Error(t('vaultApp.loginRequired'));
+    try {
+      await new SyncClient(new ApiClient(serverUrl(), locale), s).deleteChatConversation(storage, peerId);
+    } catch (err) {
+      if (err instanceof ApiAuthError) expireSession();
+      throw err;
+    }
+    setChatMessages((prev) => prev.filter((m) => m.peerId !== peerId));
+    setChatPeerHidden(peerId, true);
+    clearPeerUnread(peerId);
+    if (activePeerRef.current === peerId) {
+      setActivePeerId(null);
+      setActivePeerName(null);
+    }
+  };
+
+  /** Clears the account's server-side chat history. Local history on every device is kept. */
+  const handleClearServerChatHistory = async () => {
+    const s = sessionRef.current;
+    if (!s) throw new Error(t('vaultApp.loginRequired'));
+    try {
+      return await new SyncClient(new ApiClient(serverUrl(), locale), s).clearServerChatHistory();
+    } catch (err) {
+      if (err instanceof ApiAuthError) expireSession();
+      throw err;
+    }
   };
 
   const ensureImReady = async (): Promise<IMClient> => {
@@ -892,6 +964,7 @@ export function MobileApp() {
     const client = await ensureImReady();
     client.upsertSession(peer.userId, peer.username, peer.exchangePubkey);
     saveChatSessions(client.allSessions(), loadStorageNamespace());
+    setChatPeerHidden(peer.userId, false);
     setActivePeerId(peer.userId);
     setActivePeerName(peer.username);
     setDrawerOpen(false);
@@ -1230,13 +1303,19 @@ export function MobileApp() {
     () =>
       buildChatSessions(
         chatMessages,
-        loadChatSessions(loadStorageNamespace()).map((s) => ({ peerId: s.peerId, peerName: s.peerUsername })),
+        (() => {
+          // Message-less sessions of permanently deleted conversations stay off the list.
+          const hidden = new Set(loadHiddenChatPeers(loadStorageNamespace()));
+          return loadChatSessions(loadStorageNamespace())
+            .filter((s) => !hidden.has(s.peerId))
+            .map((s) => ({ peerId: s.peerId, peerName: s.peerUsername }));
+        })(),
         activePeerId,
         activePeerName,
         t,
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [chatMessages, activePeerId, activePeerName, imConnected, t],
+    [chatMessages, activePeerId, activePeerName, imConnected, chatListNonce, t],
   );
 
   const totalUnread = useMemo(
@@ -2330,6 +2409,8 @@ export function MobileApp() {
                     setDrawerOpen(false);
                   }}
                   onStartChat={handleStartChat}
+                  onDeleteChat={handleDeleteChat}
+                  onClearServerHistory={handleClearServerChatHistory}
                 />
               ) : (
                 <AiSessionTree

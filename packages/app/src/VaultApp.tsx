@@ -13,6 +13,8 @@ import {
   saveChatSessions,
   loadChatUnread,
   saveChatUnread,
+  loadHiddenChatPeers,
+  saveHiddenChatPeers,
   loadChatNotificationSettings,
   saveChatNotificationSettings,
   loadUiTheme,
@@ -663,11 +665,27 @@ export function VaultApp() {
   const scheduleChatPushRef = useRef(scheduleChatPush);
   scheduleChatPushRef.current = scheduleChatPush;
 
+  /** Bumped when the hidden-peer list (localStorage) changes, to recompute the chat list. */
+  const [chatListNonce, setChatListNonce] = useState(0);
+  /**
+   * A permanently deleted conversation keeps its IM session (the replay counters must survive,
+   * or the peer would reject our next messages), so the peer is only *hidden* from the chat
+   * list — until a new message arrives or the user starts the chat again.
+   */
+  const setChatPeerHidden = useCallback((peerId: string, hidden: boolean) => {
+    const ns = loadStorageNamespace();
+    const current = loadHiddenChatPeers(ns);
+    if (current.includes(peerId) === hidden) return;
+    saveHiddenChatPeers(hidden ? [...current, peerId] : current.filter((id) => id !== peerId), ns);
+    setChatListNonce((n) => n + 1);
+  }, []);
+
   const persistChatMessage = useCallback(
     async (message: ChatMessage) => {
       const k = keysRef.current;
       if (!k) return;
       await storage.saveChatMessage(message, k.notesKey);
+      setChatPeerHidden(message.peerId, false);
       setChatMessages((prev) => {
         if (prev.some((m) => m.id === message.id)) {
           return prev.map((m) => (m.id === message.id ? message : m));
@@ -676,7 +694,7 @@ export function VaultApp() {
       });
       scheduleChatPushRef.current();
     },
-    [storage],
+    [storage, setChatPeerHidden],
   );
 
   // Delivery/read receipts only ever move a message's status forward
@@ -720,6 +738,18 @@ export function VaultApp() {
       return next;
     });
   }, []);
+
+  /** Conversations deleted on another device: sync already dropped the local rows — take the
+   *  now-empty sessions off the chat list as well. */
+  const applyRemovedChatPeers = useCallback(
+    (peerIds: string[]) => {
+      for (const id of peerIds) {
+        setChatPeerHidden(id, true);
+        clearPeerUnread(id);
+      }
+    },
+    [setChatPeerHidden, clearPeerUnread],
+  );
 
   const migrateLegacyChat = useCallback(
     async (derived: VaultKeys) => {
@@ -767,10 +797,13 @@ export function VaultApp() {
     const s = sessionRef.current;
     if (!k || !s) throw new Error(t('chatPanel.syncNeedsLogin'));
     const client = new SyncClient(new ApiClient(serverUrl, locale), s);
-    const { pulled, deletedAttachmentIds } = await client.syncChatMessages(storage);
-    if (pulled > 0 && keysRef.current === k) await loadChatHistory(k);
-    if (keysRef.current === k) stripDeletedAttachmentRefs(deletedAttachmentIds, k);
-  }, [serverUrl, locale, storage, loadChatHistory, stripDeletedAttachmentRefs, t]);
+    const { pulled, deletedAttachmentIds, removedPeerIds } = await client.syncChatMessages(storage);
+    if ((pulled > 0 || removedPeerIds.length > 0) && keysRef.current === k) await loadChatHistory(k);
+    if (keysRef.current === k) {
+      stripDeletedAttachmentRefs(deletedAttachmentIds, k);
+      applyRemovedChatPeers(removedPeerIds);
+    }
+  }, [serverUrl, locale, storage, loadChatHistory, stripDeletedAttachmentRefs, applyRemovedChatPeers, t]);
 
   const processIncomingChat = useCallback(
     async (peerId: string, plaintext: string, msgId: string, sentAt: string) => {
@@ -866,15 +899,18 @@ export function VaultApp() {
     () =>
       buildChatSessions(
         chatMessages,
-        loadChatSessions(loadStorageNamespace()).map((s) => ({
-          peerId: s.peerId,
-          peerName: s.peerUsername,
-        })),
+        (() => {
+          // Message-less sessions of permanently deleted conversations stay off the list.
+          const hidden = new Set(loadHiddenChatPeers(loadStorageNamespace()));
+          return loadChatSessions(loadStorageNamespace())
+            .filter((s) => !hidden.has(s.peerId))
+            .map((s) => ({ peerId: s.peerId, peerName: s.peerUsername }));
+        })(),
         activePeerId,
         activePeerName,
         t,
       ),
-    [chatMessages, activePeerId, activePeerName, imConnected, appView, t],
+    [chatMessages, activePeerId, activePeerName, imConnected, appView, chatListNonce, t],
   );
 
   const totalUnread = useMemo(
@@ -1349,9 +1385,14 @@ export function VaultApp() {
             // Already-logged-in unlock: pull any chat history synced from other devices.
             try {
               const client = new SyncClient(new ApiClient(serverUrl, locale), sessionAtUnlock);
-              const { pulled, deletedAttachmentIds } = await client.syncChatMessages(storage);
-              if (pulled > 0 && keysRef.current === derived) await loadChatHistory(derived);
-              if (keysRef.current === derived) stripDeletedAttachmentRefs(deletedAttachmentIds, derived);
+              const { pulled, deletedAttachmentIds, removedPeerIds } = await client.syncChatMessages(storage);
+              if ((pulled > 0 || removedPeerIds.length > 0) && keysRef.current === derived) {
+                await loadChatHistory(derived);
+              }
+              if (keysRef.current === derived) {
+                stripDeletedAttachmentRefs(deletedAttachmentIds, derived);
+                applyRemovedChatPeers(removedPeerIds);
+              }
               const ai = await client.syncAiSessions(storage, derived.notesKey);
               if (ai.pulled > 0 && keysRef.current === derived) {
                 const aiList = await storage.listAiSessions(derived.notesKey);
@@ -1368,7 +1409,7 @@ export function VaultApp() {
         }
       })();
     },
-    [storage, prepareSearchIndexInBackground, session, initIM, serverUrl, locale, loadChatHistory, restoreTabState, expireSession, stripDeletedAttachmentRefs],
+    [storage, prepareSearchIndexInBackground, session, initIM, serverUrl, locale, loadChatHistory, restoreTabState, expireSession, stripDeletedAttachmentRefs, applyRemovedChatPeers],
   );
 
   const handleCreateVault = async (password: string) => {
@@ -3333,6 +3374,7 @@ export function VaultApp() {
     }
     await saveSearchSnapshot(derived.indexKey, result.notes);
     await loadChatHistory(derived);
+    applyRemovedChatPeers(result.result.chatRemovedPeerIds);
     const { pushed, pulled, conflicts, attachmentsPushed, attachmentsPulled } = result.result;
     setSyncStatus(
       t('vaultApp.syncResult', {
@@ -3493,9 +3535,12 @@ export function VaultApp() {
     void (async () => {
       try {
         const client = new SyncClient(api, s);
-        const { pulled, deletedAttachmentIds } = await client.syncChatMessages(storage);
-        if (pulled > 0 && keysRef.current) await loadChatHistory(keysRef.current);
-        if (keysRef.current) stripDeletedAttachmentRefs(deletedAttachmentIds, keysRef.current);
+        const { pulled, deletedAttachmentIds, removedPeerIds } = await client.syncChatMessages(storage);
+        if ((pulled > 0 || removedPeerIds.length > 0) && keysRef.current) await loadChatHistory(keysRef.current);
+        if (keysRef.current) {
+          stripDeletedAttachmentRefs(deletedAttachmentIds, keysRef.current);
+          applyRemovedChatPeers(removedPeerIds);
+        }
         const k = keysRef.current;
         if (k) {
           const ai = await client.syncAiSessions(storage, k.notesKey);
@@ -3528,6 +3573,7 @@ export function VaultApp() {
       }
       await saveSearchSnapshot(keys.indexKey, result.notes);
       await loadChatHistory(keys);
+      applyRemovedChatPeers(result.result.chatRemovedPeerIds);
       if (result.result.aiPulled > 0) {
         // AI sessions pulled from another device: refresh the tree, keeping the active session
         // when it still exists.
@@ -3573,6 +3619,7 @@ export function VaultApp() {
     const client = await ensureImReady();
     client.upsertSession(peer.userId, peer.username, peer.exchangePubkey);
     saveChatSessions(client.allSessions(), loadStorageNamespace());
+    setChatPeerHidden(peer.userId, false);
     setActivePeerId(peer.userId);
     setActivePeerName(peer.username);
   };
@@ -3621,6 +3668,43 @@ export function VaultApp() {
     // Its attachments became deletion tombstones — push them so cloud copies go away too.
     scheduleChatPushRef.current();
   };
+
+  /**
+   * Permanently deletes one conversation: server copy first (a failure there leaves everything
+   * intact), then the local rows. Other devices of the account follow on their next chat sync.
+   */
+  const handleDeleteChat = useCallback(
+    async (peerId: string) => {
+      const s = sessionRef.current;
+      if (!keysRef.current || !s) throw new Error(t('vaultApp.loginRequired'));
+      try {
+        await new SyncClient(new ApiClient(serverUrl, locale), s).deleteChatConversation(storage, peerId);
+      } catch (err) {
+        if (err instanceof ApiAuthError) expireSession();
+        throw err;
+      }
+      setChatMessages((prev) => prev.filter((m) => m.peerId !== peerId));
+      setChatPeerHidden(peerId, true);
+      clearPeerUnread(peerId);
+      if (activePeerRef.current === peerId) {
+        setActivePeerId(null);
+        setActivePeerName(null);
+      }
+    },
+    [serverUrl, locale, storage, expireSession, setChatPeerHidden, clearPeerUnread, t],
+  );
+
+  /** Clears the account's server-side chat history. Local history on every device is kept. */
+  const handleClearServerChatHistory = useCallback(async () => {
+    const s = sessionRef.current;
+    if (!s) throw new Error(t('vaultApp.loginRequired'));
+    try {
+      return await new SyncClient(new ApiClient(serverUrl, locale), s).clearServerChatHistory();
+    } catch (err) {
+      if (err instanceof ApiAuthError) expireSession();
+      throw err;
+    }
+  }, [serverUrl, locale, expireSession, t]);
 
   /** Local load with an on-demand cloud fallback: attachment blobs are not bulk-downloaded
    *  during history sync, so a device that never held the payload fetches it here when the
@@ -4362,6 +4446,8 @@ export function VaultApp() {
                 clearPeerUnread(id);
               }}
               onStartChat={handleStartChat}
+              onDeleteChat={handleDeleteChat}
+              onClearServerHistory={handleClearServerChatHistory}
             />
           ) : appView === 'tools' ? (
             <ToolsSidebar active={activeTool} onSelect={setActiveTool} />

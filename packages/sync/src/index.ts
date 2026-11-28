@@ -1,4 +1,5 @@
 import type { AiMessage, AiSessionKind, AiSessionNode, NoteNode, SyncNotePayload } from '@fastnote/shared';
+import { META_KEYS } from '@fastnote/shared';
 import {
   decryptJson,
   encryptJson,
@@ -17,6 +18,19 @@ import DiffMatchPatch from 'diff-match-patch';
  * an oversized PUT gets the connection reset, surfacing as an opaque "Failed to fetch").
  */
 const MAX_AI_SESSION_PUSH_BYTES = 30 * 1024 * 1024;
+
+/** Conversation-deletion markers this device has already applied: `{ [peerId]: clearedBefore }`. */
+async function loadAppliedChatDeletes(storage: StorageAdapter): Promise<Record<string, string>> {
+  try {
+    const raw = await storage.getMeta(META_KEYS.chatDeleteMarkers);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, string>)
+      : {};
+  } catch {
+    return {};
+  }
+}
 
 function toPayload(note: NoteNode): SyncNotePayload {
   return {
@@ -106,6 +120,8 @@ export interface SyncResult {
   attachmentsPulled: number;
   chatPushed: number;
   chatPulled: number;
+  /** Peers whose local messages were dropped because the conversation was deleted elsewhere. */
+  chatRemovedPeerIds: string[];
   aiPushed: number;
   aiPulled: number;
 }
@@ -243,6 +259,7 @@ export class SyncClient {
     let attachmentsPulled = 0;
     let chatPushed = 0;
     let chatPulled = 0;
+    let chatRemovedPeerIds: string[] = [];
     let aiPushed = 0;
     let aiPulled = 0;
     const localMap = new Map(notes.map((n) => [n.id, n]));
@@ -391,6 +408,7 @@ export class SyncClient {
       const chat = await this.syncChatMessages(storage);
       chatPushed = chat.pushed;
       chatPulled = chat.pulled;
+      chatRemovedPeerIds = chat.removedPeerIds;
       const ai = await this.syncAiSessions(storage, notesKey);
       aiPushed = ai.pushed;
       aiPulled = ai.pulled;
@@ -406,6 +424,7 @@ export class SyncClient {
         attachmentsPulled,
         chatPushed,
         chatPulled,
+        chatRemovedPeerIds,
         aiPushed,
         aiPulled,
       },
@@ -471,15 +490,35 @@ export class SyncClient {
    */
   async syncChatMessages(
     storage: StorageAdapter,
-  ): Promise<{ pushed: number; pulled: number; deletedAttachmentIds: string[] }> {
+  ): Promise<{ pushed: number; pulled: number; deletedAttachmentIds: string[]; removedPeerIds: string[] }> {
     const pushed = await this.pushChatMessages(storage);
     let pulled = 0;
 
-    const remoteItems = await this.api.pullChatMessages(this.session.token);
+    const { items: remoteItems, deletedPeers } = await this.api.pullChatMessages(this.session.token);
     for (const item of remoteItems) {
       if (await storage.hasChatMessage(item.message_id)) continue;
       await storage.saveChatMessageFromRemote(item);
       pulled++;
+    }
+
+    // Conversations permanently deleted on another device: drop our local copies of everything
+    // sent up to the deletion (later messages belong to a conversation that was resumed).
+    // Each marker is applied exactly once per device — `cleared_before` is server time while
+    // `sentAt` comes from the sending device's clock, so re-applying it on every sync could
+    // keep eating new messages from a device whose clock runs behind.
+    // `removedPeerIds` tells the caller which threads actually lost messages here.
+    const removedPeerIds: string[] = [];
+    if (deletedPeers.length > 0) {
+      const applied = await loadAppliedChatDeletes(storage);
+      let changed = false;
+      for (const marker of deletedPeers) {
+        if ((applied[marker.peer_id] ?? '') >= marker.cleared_before) continue;
+        const removed = await storage.deleteChatConversation(marker.peer_id, marker.cleared_before);
+        if (removed > 0) removedPeerIds.push(marker.peer_id);
+        applied[marker.peer_id] = marker.cleared_before;
+        changed = true;
+      }
+      if (changed) await storage.setMeta(META_KEYS.chatDeleteMarkers, JSON.stringify(applied));
     }
 
     // Attachment blobs are NOT bulk-downloaded here (they can be large); devices fetch them on
@@ -494,7 +533,31 @@ export class SyncClient {
       deletedAttachmentIds.push(item.attachment_id);
     }
 
-    return { pushed, pulled, deletedAttachmentIds };
+    return { pushed, pulled, deletedAttachmentIds, removedPeerIds };
+  }
+
+  /**
+   * Permanently deletes one conversation: server blobs first (so a failure leaves everything
+   * intact instead of a local-only delete that the next sync would undo), then the local rows.
+   * The account's other devices follow on their next chat sync.
+   */
+  async deleteChatConversation(storage: StorageAdapter, peerId: string): Promise<void> {
+    const { clearedBefore } = await this.api.deleteChatConversation(this.session.token, peerId);
+    await storage.deleteChatConversation(peerId);
+    // Our own marker is already applied — don't let the next sync run it against whatever
+    // gets sent in this conversation from now on.
+    if (clearedBefore) {
+      const applied = await loadAppliedChatDeletes(storage);
+      if ((applied[peerId] ?? '') < clearedBefore) {
+        applied[peerId] = clearedBefore;
+        await storage.setMeta(META_KEYS.chatDeleteMarkers, JSON.stringify(applied));
+      }
+    }
+  }
+
+  /** Clears the account's server-side chat history; local history is left untouched. */
+  async clearServerChatHistory(): Promise<{ messages: number; attachments: number }> {
+    return this.api.clearChatHistory(this.session.token);
   }
 
   /**

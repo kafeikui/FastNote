@@ -116,6 +116,7 @@ interface RelayData {
   attachment_blobs: Array<AttachmentBlobRecord & { user_id: string }>;
   message_queue: MessageQueueRecord[];
   chat_blobs: Array<ChatBlobRecord & { user_id: string }>;
+  chat_clears: Array<ChatClearRecord & { user_id: string }>; // 见 §2.6
 }
 ```
 
@@ -181,6 +182,15 @@ interface RelayData {
 与 `note_blobs`/`attachment_blobs` 不同，聊天消息视为不可变（没有版本号/冲突副本机制）：`PUT /api/v1/sync/chat/:messageId` 只在本地消息尚未标记 `synced` 时推送一次；`GET /api/v1/sync/chat` 拉取该账号下的全部消息，客户端对本地已存在的 `id` 直接跳过（不会用远端内容覆盖本地，因此本地对 `status` 字段的后续更新——送达/已读——不会被拉取覆盖，但也不会再被重新推送同步到其他设备）。这张表与 `message_queue`（§2.4）是两套完全独立的机制：`message_queue` 是離線期间的临时收件箱，送达后即删除；`chat_blobs` 是账号维度的永久历史副本，用于新设备登录云账号后补齐历史聊天记录。
 
 > 说明：**没有 `prekeys` 表和 `devices` 表**——当前 IM 只用注册时/设置里上传的单一静态 `exchange_pubkey` 做 ECDH，没有 Signal 风格的一次性/签名预密钥体系，也不做多设备管理。
+
+### 2.6 `chat_clears`（含 `user_id`，逻辑主键 `(user_id, peer_id)`，聊天历史删除标记）
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| peer_id | string | 被永久删除的会话对端 ID；`*` 表示账号级「清空服务器聊天历史」 |
+| cleared_before | string | 服务端执行删除的时刻（ISO），同一 `(user_id, peer_id)` 重复删除只保留最新值 |
+
+写入时机：`DELETE /api/v1/sync/chat/peers/:peerId`（单会话）与 `DELETE /api/v1/sync/chat`（全账号），两者同时把对应的 `chat_blobs` / `chat_attachment_blobs` 行物理删除（全账号清空保留附件墓碑行）。用途有二：① 拦截迟到推送——之后到达的 `sent_at`/`updated_at` 不晚于标记的消息、附件直接丢弃，已删历史不会被离线设备补推复活；② 单会话标记经 `GET /api/v1/sync/chat` 的 `deleted_peers` 下发给同账号其它设备，由它们删除本地副本（`*` 标记不下发，清空服务器不影响任何设备的本地记录）。客户端已应用过的标记记在 `vault_meta.chat_delete_markers`（JSON `{peerId: clearedBefore}`），每个标记只应用一次。详见 `docs/PROTOCOL.md`。
 
 ## 3. 加密字段与密钥对照
 

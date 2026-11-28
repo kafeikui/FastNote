@@ -63,6 +63,20 @@ export interface ChatAttachmentBlobRecord {
   updated_at: string;
 }
 
+/** Peer id used by the account-wide "clear server chat history" marker. */
+export const CHAT_CLEAR_ALL = '*';
+
+/**
+ * "Chat history up to `cleared_before` was deleted" marker, per conversation (`peer_id`) or for
+ * the whole account (`peer_id` = CHAT_CLEAR_ALL). Late pushes of older blobs from devices that
+ * were offline are dropped against it, and per-conversation markers are handed to the account's
+ * other devices so they delete their local copies too.
+ */
+export interface ChatClearRecord {
+  peer_id: string;
+  cleared_before: string;
+}
+
 /** A durable per-account copy of one AI Workbench session/folder as an opaque encrypted blob,
  * merged across devices with last-writer-wins on `updated_at` (tombstones for deletions). */
 export interface AiBlobRecord {
@@ -79,6 +93,7 @@ interface RelayData {
   message_queue: MessageQueueRecord[];
   chat_blobs: Array<ChatBlobRecord & { user_id: string }>;
   chat_attachment_blobs: Array<ChatAttachmentBlobRecord & { user_id: string }>;
+  chat_clears: Array<ChatClearRecord & { user_id: string }>;
   ai_blobs: Array<AiBlobRecord & { user_id: string }>;
 }
 
@@ -90,6 +105,7 @@ function emptyData(): RelayData {
     message_queue: [],
     chat_blobs: [],
     chat_attachment_blobs: [],
+    chat_clears: [],
     ai_blobs: [],
   };
 }
@@ -116,6 +132,7 @@ export class JsonRelayStore {
         message_queue: parsed.message_queue ?? [],
         chat_blobs: parsed.chat_blobs ?? [],
         chat_attachment_blobs: parsed.chat_attachment_blobs ?? [],
+        chat_clears: parsed.chat_clears ?? [],
         ai_blobs: parsed.ai_blobs ?? [],
       };
     } catch {
@@ -158,13 +175,14 @@ export class JsonRelayStore {
   }
 
   importAll(
-    data: Omit<RelayData, 'ai_blobs' | 'chat_attachment_blobs'> &
-      Partial<Pick<RelayData, 'ai_blobs' | 'chat_attachment_blobs'>>,
+    data: Omit<RelayData, 'ai_blobs' | 'chat_attachment_blobs' | 'chat_clears'> &
+      Partial<Pick<RelayData, 'ai_blobs' | 'chat_attachment_blobs' | 'chat_clears'>>,
   ): void {
     this.data = {
       ...data,
       ai_blobs: data.ai_blobs ?? [],
       chat_attachment_blobs: data.chat_attachment_blobs ?? [],
+      chat_clears: data.chat_clears ?? [],
     };
     this.writeNow();
   }
@@ -355,6 +373,61 @@ export class JsonRelayStore {
   listChatMessages(userId: string): ChatBlobRecord[] {
     return this.data.chat_blobs
       .filter((c) => c.user_id === userId)
+      .map(({ user_id: _uid, ...rest }) => rest);
+  }
+
+  /**
+   * Permanently removes the account's stored chat history — one conversation (`peerId`) or all
+   * of it (`peerId` null) — message blobs and attachment blobs alike, and records the clear
+   * marker. Returns how many rows were dropped.
+   *
+   * Attachment tombstones (already-empty rows) survive an account-wide clear: that clear is
+   * not propagated to devices, so they still need the tombstones to learn about attachments
+   * deleted earlier. A per-conversation delete drops them too — its marker covers everything.
+   */
+  clearChatHistory(
+    userId: string,
+    peerId: string | null,
+    clearedBefore: string,
+  ): { messages: number; attachments: number } {
+    const doomed = (row: { user_id: string; peer_id: string }) =>
+      row.user_id === userId && (peerId === null || row.peer_id === peerId);
+    const messagesBefore = this.data.chat_blobs.length;
+    const attachmentsBefore = this.data.chat_attachment_blobs.length;
+    this.data.chat_blobs = this.data.chat_blobs.filter((c) => !doomed(c));
+    this.data.chat_attachment_blobs = this.data.chat_attachment_blobs.filter(
+      (a) => !doomed(a) || (peerId === null && a.deleted === 1),
+    );
+
+    const markerPeer = peerId ?? CHAT_CLEAR_ALL;
+    const existing = this.data.chat_clears.find((c) => c.user_id === userId && c.peer_id === markerPeer);
+    if (existing) {
+      if (clearedBefore > existing.cleared_before) existing.cleared_before = clearedBefore;
+    } else {
+      this.data.chat_clears.push({ user_id: userId, peer_id: markerPeer, cleared_before: clearedBefore });
+    }
+    this.scheduleSave();
+    return {
+      messages: messagesBefore - this.data.chat_blobs.length,
+      attachments: attachmentsBefore - this.data.chat_attachment_blobs.length,
+    };
+  }
+
+  /** Latest clear marker covering `peerId` (its own or the account-wide one); '' when none. */
+  chatClearedBefore(userId: string, peerId: string): string {
+    let latest = '';
+    for (const c of this.data.chat_clears) {
+      if (c.user_id !== userId) continue;
+      if (c.peer_id !== peerId && c.peer_id !== CHAT_CLEAR_ALL) continue;
+      if (c.cleared_before > latest) latest = c.cleared_before;
+    }
+    return latest;
+  }
+
+  /** Per-conversation deletion markers, for the account's other devices to apply locally. */
+  listChatDeletedPeers(userId: string): ChatClearRecord[] {
+    return this.data.chat_clears
+      .filter((c) => c.user_id === userId && c.peer_id !== CHAT_CLEAR_ALL)
       .map(({ user_id: _uid, ...rest }) => rest);
   }
 

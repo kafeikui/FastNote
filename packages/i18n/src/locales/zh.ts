@@ -229,7 +229,7 @@ export const zh = {
     deleteMessage: '删除此消息',
     resendMessage: '重发此消息',
     timeoutConnect:
-      '连接 Anthropic 服务器超时（30 秒无响应）。请检查网络能否访问 api.anthropic.com——中国大陆直连不可达，需要可用的代理；也请确认模型 ID 拼写正确（如 claude-sonnet-5）。',
+      '连接 Anthropic 服务器超时（30 秒无响应）。请检查网络能否访问 api.anthropic.com——中国大陆直连不可达，需要可用的代理；也请确认模型 ID 拼写正确（如 claude-sonnet-5-5）。',
     timeoutStream: '回复流中断（90 秒未收到新内容），请求已停止，可重试。',
     thinkingDeep: '深度思考中…（模型已思考 {chars} 字，正文尚未开始输出）',
     sentAt: '发送',
@@ -443,6 +443,19 @@ export const zh = {
     startFailed: '无法开始会话',
     selfChat: '文件传输助手',
     selfChatHint: '给自己发消息或文件，在所有已登录设备间同步',
+    deleteChat: '永久删除此聊天',
+    deleteChatConfirm:
+      '永久删除与「{name}」的聊天？\n\n全部消息和附件将从本机和服务器删除，你的其他设备同步后也会删除，此操作不可恢复。\n（对方设备上的记录不受影响）',
+    deleteSelfChatConfirm:
+      '永久清空「{name}」？\n\n全部消息和附件将从本机和服务器删除，你的其他设备同步后也会删除，此操作不可恢复。',
+    deleteChatFailed: '删除聊天失败',
+    clearServer: '清空服务器聊天历史',
+    clearServerHint: '删除服务器上保存的全部聊天记录和聊天附件（不影响各设备本地的记录）',
+    clearServerConfirm:
+      '清空服务器上的全部聊天历史？\n\n· 服务器上保存的所有聊天消息和聊天附件将被永久删除\n· 本机及其他设备上已有的本地聊天记录不受影响\n· 新登录的设备将无法再拉取这些历史；仅存于云端、未下载到本机的附件将无法再打开',
+    clearServerConfirmAgain: '再次确认：服务器上的聊天历史一经清空无法恢复。确定继续吗？',
+    clearServerDone: '已清空服务器聊天历史：{messages} 条消息、{attachments} 个附件',
+    clearServerFailed: '清空服务器聊天历史失败',
   },
   chatAttachment: {
     deleteConfirm: '删除附件「{name}」？将同时从云端删除，其他设备同步后也会移除，此操作不可恢复。',
@@ -575,6 +588,7 @@ export const zh = {
     userNotFound: '用户不存在',
     syncPushFailed: '同步上传失败',
     syncPullFailed: '同步拉取失败',
+    chatDeleteFailed: '删除服务器聊天记录失败（服务器可能尚未升级）',
     attachmentPushFailed: '附件上传失败',
     attachmentPullFailed: '附件拉取失败',
     defaultVaultLabel: '新加密库',
